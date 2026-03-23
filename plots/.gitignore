@@ -1,0 +1,7 @@
+*.txt
+*-inc-eps-converted-to.pdf
+*.eps
+*.aux
+*.log
+*.pdf
+*.tex

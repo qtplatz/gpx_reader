@@ -1,3 +1,26 @@
+// -*- C++ -*-
+/**************************************************************************
+** Copyright (C) 2020 MS-Cheminformatics LLC / Advanced Instrumentation Project
+*
+** Contact: toshi.hondo@qtplatz.com
+**
+** Commercial Usage
+**
+** Licensees holding valid MS-Cheminformatics commercial licenses may use this
+** file in accordance with the MS-Cheminformatics Commercial License Agreement
+** provided with the Software or, alternatively, in accordance with the terms
+** contained in a written agreement between you and MS-Cheminformatics.
+**
+** GNU Lesser General Public License Usage
+**
+** Alternatively, this file may be used under the terms of the GNU Lesser
+** General Public License version 2.1 as published by the Free Software
+** Foundation and appearing in the file LICENSE.TXT included in the
+** packaging of this file.  Please review the following information to
+** ensure the GNU Lesser General Public License version 2.1 requirements
+** will be met: http://www.gnu.org/licenses/old-licenses/lgpl-2.1.html.
+**
+**************************************************************************/
 
 #include "iso8601.hpp"
 #include "date_time.hpp"
@@ -36,7 +59,28 @@ namespace {
             return {R * c, distance_};
         }
     };
+
+    template<size_t N = 13>
+    class pace_calculator {
+        std::array< std::tuple< std::chrono::system_clock::time_point, double >, N > trace_; // tp, travel_distance
+        size_t n_;
+    public:
+        pace_calculator() : n_(0) {}
+
+        double operator()( std::tuple< std::chrono::system_clock::time_point, double > && datum ) {
+            trace_[n_++ % N] = std::move(datum);
+            if ( n_ >= N ){
+                auto s = std::chrono::duration_cast< std::chrono::seconds >( std::get<0>(trace_[(n_-1)%N]) - std::get<0>(trace_[n_ % N]) ).count();
+                auto d = std::get<1>(trace_[(n_-1) % N]) - std::get<1>(trace_[n_ % N]);
+                // std::cerr << std::format( "{}\t{}\t dis={}, t={}\n", n_%N, n_, d, s );
+                return (1000./60.)/(d/s);
+            }
+            return {};
+        }
+    };
 }
+
+// GAP Factor = 1 + 9x + 58x^2  \text{GAP Speed} = \text{Actual Speed} \times Factor$$
 
 int
 main(int argc, char *argv[])
@@ -67,14 +111,14 @@ main(int argc, char *argv[])
                 std::cout << "#Creator: " << node.node().attribute("creator").as_string() << std::endl;
             }
 
-            size_t t0 = 0;
-            std::chrono::system_clock::time_point tp0;
+            std::chrono::system_clock::time_point tp, tp0, tp1;
             haversine hsine;
+            pace_calculator pacer;
             if ( auto trk = doc.select_node( "./gpx/trk" ) ) {
                 auto trkpts = trk.node().select_nodes( "./trkseg/trkpt" );
 
                 std::cout << std::format( "#total {} track points", trkpts.size() ) << std::endl;
-                std::cout << "#lat,\tlon,\ttime,\telapsed_time,\tele,\thAcc,\tvAcc,\t,hr,\t,course,\tcad,\tdistance,\ttravelled" << std::endl;
+                std::cout << "#lat,\tlon,\ttime,\telapsed_time,\tele,\thAcc,\tvAcc,\t,hr,\tcourse,\tcad,\tdistance,\ttravelled,\tpace" << std::endl;
 
                 for ( const auto& trkpt: trkpts ) {
 
@@ -83,12 +127,13 @@ main(int argc, char *argv[])
                     auto time = trkpt.node().select_node( "time" ).node().text().as_string();
                     auto ele = trkpt.node().select_node( "ele" ).node().text().as_double();
 
-                    std::chrono::system_clock::time_point tp;
                     size_t elapsed_time = 0;
                     if ( auto tp_ = iso8601::parse( time, time + std::strlen(time) ) ) {
+                        tp1 = tp;
                         tp = std::chrono::time_point_cast< std::chrono::seconds >(*tp_);
+
                         if ( tp0 == std::chrono::system_clock::time_point{} ) {
-                            tp0 = tp;
+                            tp0 = tp1 = tp;
                             hsine = haversine( {lat, lon} );
                         }
                         elapsed_time = std::chrono::duration_cast<std::chrono::seconds>(tp - tp0).count();
@@ -97,7 +142,7 @@ main(int argc, char *argv[])
                     auto track = std::make_tuple( lat, lon, date_time::to_iso<std::chrono::seconds>(tp), elapsed_time, ele );
                     constexpr const size_t N = std::tuple_size< decltype( track ) >::value;
 
-                    std::tuple< double, double, int, double, int, double, double > ext { 0, 0, 0, 0, 0, 0, 0 };
+                    std::tuple< double, double, int, double, int, double, double, double > ext { 0, 0, 0, 0, 0, 0, 0, 0 };
 
                     if ( auto extention = trkpt.node().select_node("./extensions/gpxtpx:TrackPointExtension") ) {
 
@@ -120,11 +165,16 @@ main(int argc, char *argv[])
                         auto [d1,d2] = hsine( {std::get<0>(track), std::get<1>(track)} );
                         std::get<5>(ext) = d1;  // distance from previous point
                         std::get<6>(ext) = d2;  // distance-travelled
+                        auto v = d1 / (std::chrono::duration_cast<std::chrono::milliseconds>(tp - tp1).count() / 1000.);
+                        if ( v >= 0.5 )
+                            std::get<7>(ext) = (1000.0/60)/v; // m/s -> min/km
+
+                        std::get<7>(ext) = pacer({ tp, d2 });
 
                         auto a = std::tuple_cat( track, ext );
 
                         std::cout << std::apply( [&](auto... pack) {
-                            return std::format("{},\t{},\t\"{}\",\t{},\t{},\t{},\t{},\t{},\t{},\t{},\t{},\t{}", pack...);
+                            return std::format("{},\t{},\t\"{}\",\t{},\t{},\t{},\t{},\t{},\t{},\t{},\t{},\t{},\t{}", pack...);
                         }, a ) << std::endl;
                     }
                 }
