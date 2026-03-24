@@ -30,7 +30,9 @@
 #include <cmath>
 #include <format>
 #include <iostream>
+#include <numeric>
 #include <tuple>
+#define DEBUG 1
 
 namespace po = boost::program_options;
 using namespace adportable;
@@ -51,7 +53,8 @@ namespace {
             double dLon = (std::get<lon>(coord) - std::get<lon>(prev_coord_)) * M_PI / 180.0;
 
             double a = sin(dLat/2) * sin(dLat/2) +
-                std::cos(std::get<lat>(prev_coord_) * M_PI / 180.0) * std::cos(std::get<lat>(coord) * M_PI / 180.0) *
+                std::cos(std::get<lat>(prev_coord_) * M_PI / 180.0) *
+                std::cos(std::get<lat>(coord) * M_PI / 180.0) *
                 std::sin(dLon/2) * std::sin(dLon/2);
             double c = 2 * std::atan2(sqrt(a), std::sqrt(1-a));
             prev_coord_ = std::move( coord );
@@ -70,14 +73,32 @@ namespace {
         double operator()( std::tuple< std::chrono::system_clock::time_point, double > && datum ) {
             trace_[n_++ % N] = std::move(datum);
             if ( n_ >= N ){
-                auto s = std::chrono::duration_cast< std::chrono::seconds >( std::get<0>(trace_[(n_-1)%N]) - std::get<0>(trace_[n_ % N]) ).count();
-                auto d = std::get<1>(trace_[(n_-1) % N]) - std::get<1>(trace_[n_ % N]);
-                // std::cerr << std::format( "{}\t{}\t dis={}, t={}\n", n_%N, n_, d, s );
-                return (1000./60.)/(d/s);
+                double s = std::chrono::duration_cast< std::chrono::seconds >(
+                    std::get<0>(trace_[(n_-1)%N]) - std::get<0>(trace_[n_ % N]) ).count();
+                double d = std::get<1>(trace_[(n_-1) % N]) - std::get<1>(trace_[n_ % N]);
+                double v = d/s; // m/s
+                if ( v >= 0.5 )
+                    return (1000./60.)/(d/s);
             }
-            return {};
+            return std::nan("");
         }
     };
+
+    template<size_t N = 7>
+    class moving_averager {
+        std::array< double, N > trace_; // tp, travel_distance
+        size_t n_;
+    public:
+        moving_averager() : n_(0) {}
+
+        double operator()( double cad ) {
+            trace_[n_++ % N] = cad;
+            if ( n_ >= N )
+                return std::accumulate( trace_.begin(), trace_.end(), 0. ) / N;
+            return std::accumulate( trace_.begin(), trace_.begin() + n_ - 1, 0.0 ) / (n_ - 1);
+        }
+    };
+
 }
 
 // GAP Factor = 1 + 9x + 58x^2  \text{GAP Speed} = \text{Actual Speed} \times Factor$$
@@ -114,11 +135,12 @@ main(int argc, char *argv[])
             std::chrono::system_clock::time_point tp, tp0, tp1;
             haversine hsine;
             pace_calculator pacer;
+            moving_averager<11> cadence;
             if ( auto trk = doc.select_node( "./gpx/trk" ) ) {
                 auto trkpts = trk.node().select_nodes( "./trkseg/trkpt" );
 
                 std::cout << std::format( "#total {} track points", trkpts.size() ) << std::endl;
-                std::cout << "#lat,\tlon,\ttime,\telapsed_time,\tele,\thAcc,\tvAcc,\t,hr,\tcourse,\tcad,\tdistance,\ttravelled,\tpace" << std::endl;
+                std::cout << "#lat,\tlon,\ttime,\telapsed_time,\tele,\thAcc,\tvAcc,\thr,\tcourse,\tcad,\tdistance,\ttravelled,\tpace" << std::endl;
 
                 for ( const auto& trkpt: trkpts ) {
 
@@ -142,7 +164,8 @@ main(int argc, char *argv[])
                     auto track = std::make_tuple( lat, lon, date_time::to_iso<std::chrono::seconds>(tp), elapsed_time, ele );
                     constexpr const size_t N = std::tuple_size< decltype( track ) >::value;
 
-                    std::tuple< double, double, int, double, int, double, double, double > ext { 0, 0, 0, 0, 0, 0, 0, 0 };
+                    std::tuple< double, double, int, double, double, double, double, double > ext {
+                        std::nan(""), std::nan(""), std::nan(""), std::nan(""), std::nan(""), std::nan(""), std::nan(""), std::nan("") };
 
                     if ( auto extention = trkpt.node().select_node("./extensions/gpxtpx:TrackPointExtension") ) {
 
@@ -159,7 +182,7 @@ main(int argc, char *argv[])
                             std::get<3>(ext) = course.node().text().as_double();
                         }
                         if ( auto cad = extention.node().select_node("gpxtpx:cad") ) {
-                            std::get<4>(ext) = cad.node().text().as_int();
+                            std::get<4>(ext) = cadence( cad.node().text().as_int() * 2.0 );
                         }
 
                         auto [d1,d2] = hsine( {std::get<0>(track), std::get<1>(track)} );
@@ -167,7 +190,7 @@ main(int argc, char *argv[])
                         std::get<6>(ext) = d2;  // distance-travelled
                         auto v = d1 / (std::chrono::duration_cast<std::chrono::milliseconds>(tp - tp1).count() / 1000.);
                         if ( v >= 0.5 )
-                            std::get<7>(ext) = (1000.0/60)/v; // m/s -> min/km
+                            std::get<7>(ext) = (1000.0/60.0)/v; // m/s -> min/km
 
                         std::get<7>(ext) = pacer({ tp, d2 });
 
